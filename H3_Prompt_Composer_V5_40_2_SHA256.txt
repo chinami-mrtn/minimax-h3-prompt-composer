@@ -1,1 +1,6 @@
-6c0bea3a75a36ad8046fe90c02534e42ddc29b0e1c185ef72c30d9bc262b31ac  H3_Prompt_Composer_V5_40_2.html
+ba61e26c24aa5748b533561fb4dd90b541c5add994ce9358fb6b3807f8612de9  H3_Prompt_Composer_V5_40_2.html
+
+# この値は **fork 側で改造した HTML** のもの。upstream (BMB12d3) の配布物とは一致しない。
+# upstream V5.40.2 の値: 6c0bea3a75a36ad8046fe90c02534e42ddc29b0e1c185ef72c30d9bc262b31ac
+# 差分は "Send to ComfyUI" の追加のみ (2026-08-27)。
+# .gitattributes が *.html を LF に正規化するので、**LF 版**の値を載せている。
