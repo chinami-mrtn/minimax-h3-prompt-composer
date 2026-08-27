@@ -582,8 +582,9 @@ body[data-edit-workflow="background_relight"] .source-environment-field{display:
 <input type="file" id="fi" accept=".json" style="display:none" onchange="loadJSON(event)">
 <input type="file" id="aiFi" accept=".json,application/json" style="display:none" onchange="loadAISetupFile(event)">
 <input type="file" id="frameFi" accept="video/mp4,video/webm,video/quicktime,.mp4,.mov,.webm" style="display:none" onchange="loadFrameGrabVideo(event)">
+<input type="file" id="comfyWfFi" accept=".json,application/json" style="display:none" onchange="loadComfyWorkflow(event)">
   <button class="btn sm" onclick="copyAll(event)">Copy all generations</button>
-  <button class="btn primary" onclick="copyOut(event)">Copy prompt</button><span class="copy-status" id="copyStatus" role="status" aria-live="polite" hidden></span>
+  <button class="btn primary" onclick="copyOut(event)">Copy prompt</button><button class="btn primary" onclick="sendToComfy(event)" title="組んだプロンプトを手元の ComfyUI に送る">Send to ComfyUI</button><button class="btn sm ghost" onclick="configureComfyUrl()" title="送り先と読み込み済みワークフローを確認する">⚙</button><button class="btn sm ghost" onclick="openComfyWorkflowPicker()" title="API 形式のワークフロー JSON を読み込む">Workflow…</button><span class="copy-status" id="copyStatus" role="status" aria-live="polite" hidden></span>
 </header>
 
 <div class="ai-overlay" id="aiSetupModal" hidden onclick="if(event.target===this)closeAISetup()">
@@ -8084,6 +8085,192 @@ async function writeClipboard(text){
     const ok=document.execCommand('copy');ta.remove();return !!ok;
   }catch(e){console.error('Clipboard copy failed',e);return false;}
 }
+
+/* === Send to ComfyUI (fork 独自追加、2026-08-27) ==========================
+   Composer が組んだプロンプトを、手元の ComfyUI にそのまま投げる。
+
+   ワークフローは固定で埋め込まない。**API 形式の JSON を読み込ませる**ので、
+   i2v / t2v / fl2v どのモードでも同じボタンで通る。差し込むのは
+   `inputs.prompt` を持つノード一箇所だけで、起点画像や seed は ComfyUI 側で触る。
+
+   ComfyUI は --enable-cors-header で起動していること (file:// から投げるため)。
+   ========================================================================= */
+const COMFY_URL_KEY  = 'h3_prompt_composer_comfy_url';
+const COMFY_WF_KEY   = 'h3_prompt_composer_comfy_workflow';
+const COMFY_WFNAME_KEY = 'h3_prompt_composer_comfy_workflow_name';
+const COMFY_NODE_KEY = 'h3_prompt_composer_comfy_node';
+const COMFY_DEFAULT_URL = 'http://127.0.0.1:8188';
+
+function comfyUrl(){
+  const raw = localStorage.getItem(COMFY_URL_KEY) || COMFY_DEFAULT_URL;
+  return String(raw).replace(/\/+$/, '');
+}
+function comfyWorkflow(){
+  try{ const raw = localStorage.getItem(COMFY_WF_KEY); return raw ? JSON.parse(raw) : null; }
+  catch(e){ return null; }
+}
+function comfyWorkflowName(){ return localStorage.getItem(COMFY_WFNAME_KEY) || ''; }
+
+/* プロンプトを差し込める場所を返す。
+
+   ノードによって受け口の名前が違う。H3 のノード (MiniMaxH3ImageToVideo 等) は
+   `prompt`、ComfyUI 標準の CLIPTextEncode は `text`。**どちらも拾う。**
+   値が配列のものは他ノードからのリンクなので除く (文字列だけが差し込み先)。
+
+   戻り値: [{ id, key, classType, preview }] */
+const COMFY_TEXT_KEYS = ['prompt', 'text'];
+
+function comfyPromptTargets(wf){
+  if(!wf || typeof wf !== 'object') return [];
+  const out = [];
+  Object.keys(wf).forEach(id => {
+    const n = wf[id];
+    if(!n || !n.inputs) return;
+    COMFY_TEXT_KEYS.forEach(key => {
+      if(typeof n.inputs[key] !== 'string') return;
+      out.push({
+        id, key,
+        classType: n.class_type || '(class 不明)',
+        preview: String(n.inputs[key]).replace(/\s+/g, ' ').slice(0, 40),
+      });
+    });
+  });
+  return out;
+}
+
+/* 後方互換 (ノード ID だけ欲しいとき) */
+function comfyPromptNodes(wf){ return comfyPromptTargets(wf).map(t => t.id); }
+
+function openComfyWorkflowPicker(){ document.getElementById('comfyWfFi')?.click(); }
+
+function loadComfyWorkflow(ev){
+  const file = ev?.target?.files?.[0];
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try{
+      const wf = JSON.parse(String(reader.result));
+      const targets = comfyPromptTargets(wf);
+      if(!targets.length){
+        alert('この JSON には文章を受け取るノードがありません。\n\n' +
+              'ComfyUI で「Export (API)」した形式か確認してください。' +
+              'UI 形式 (Export のほう) には inputs がありません。');
+        return;
+      }
+      localStorage.setItem(COMFY_WF_KEY, JSON.stringify(wf));
+      localStorage.setItem(COMFY_WFNAME_KEY, file.name);
+      localStorage.removeItem(COMFY_NODE_KEY);   // 差し込み先は選び直す
+      showCopyStatus(`✓ ワークフローを読み込みました (${file.name}、差し込み先 ${targets.length} 件)`, true);
+    }catch(e){
+      reportAppError(e, 'loadComfyWorkflow');
+      alert('ワークフローを読めませんでした:\n\n' + ((e && e.message) || e));
+    }finally{
+      ev.target.value = '';
+    }
+  };
+  reader.readAsText(file);
+}
+
+/* 差し込み先を決める。1 件なら自動、複数なら選ばせて覚える。
+
+   CLIPTextEncode はポジティブとネガティブで 2 つ出る。取り違えると
+   打ち消し側に本文が入るので、**いま入っている文章の先頭**も一緒に見せる。 */
+function pickComfyPromptTarget(wf){
+  const targets = comfyPromptTargets(wf);
+  if(!targets.length) return null;
+  if(targets.length === 1) return targets[0];
+
+  const key = t => `${t.id}:${t.key}`;
+  const saved = localStorage.getItem(COMFY_NODE_KEY);
+  const hit = targets.find(t => key(t) === saved);
+  if(hit) return hit;
+
+  const lines = targets
+    .map(t => `  ${key(t)}  ${t.classType}${t.preview ? '  「' + t.preview + '」' : '  (空)'}`)
+    .join('\n');
+  const answer = window.prompt(
+    'プロンプトを差し込む先を選んでください。\n\n' + lines + '\n\n形式は ノードID:入力名',
+    key(targets[0])
+  );
+  if(!answer) return null;
+  const chosen = targets.find(t => key(t) === String(answer).trim());
+  if(!chosen){
+    alert(`${answer} は差し込み先になりません。上の一覧から選んでください。`);
+    return null;
+  }
+  localStorage.setItem(COMFY_NODE_KEY, key(chosen));
+  return chosen;
+}
+
+async function sendToComfy(ev){
+  resetDerivedCaches();
+  let promptText;
+  try{ promptText = build(); }
+  catch(e){
+    reportAppError(e, 'sendToComfy/build');
+    alert('このジェネレーションのプロンプトを組めませんでした:\n\n' + ((e && e.message) || e));
+    return;
+  }
+
+  let L = [];
+  try{ L = lint(promptText); }catch(e){ reportAppError(e, 'sendToComfy/lint'); }
+  const errs = L.filter(x => x[0] === 'err').length;
+  if(errs && !confirm(`チェッカーが ${errs} 件のエラーを出しています。それでも送りますか?`)) return;
+
+  let wf = comfyWorkflow();
+  if(!wf){
+    alert('先にワークフロー (API 形式の JSON) を読み込んでください。\n\n' +
+          'ComfyUI のメニュー → Workflow → Export (API) で保存したものを選びます。');
+    openComfyWorkflowPicker();
+    return;
+  }
+
+  const target = pickComfyPromptTarget(wf);
+  if(!target) return;
+
+  // 差し込みは複製に対して行う。保存しているワークフローは触らない。
+  const payload = JSON.parse(JSON.stringify(wf));
+  payload[target.id].inputs[target.key] = promptText;
+
+  const url = comfyUrl() + '/prompt';
+  try{
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: payload }),
+    });
+    const text = await res.text();
+    if(!res.ok){
+      // ComfyUI はノードの検証エラーをここに詳しく返す。丸めずに出す。
+      alert(`ComfyUI が受け取りませんでした (${res.status})\n\n${text.slice(0, 1200)}`);
+      showCopyStatus('送信できませんでした', false);
+      return;
+    }
+    let id = '';
+    try{ id = (JSON.parse(text).prompt_id || '').slice(0, 8); }catch(e){}
+    flashButton(ev && ev.currentTarget, '送信しました', 1500);
+    showCopyStatus(`✓ ComfyUI に送りました (${target.id}:${target.key}${id ? ' / ' + id : ''})`, true);
+  }catch(e){
+    reportAppError(e, 'sendToComfy/fetch');
+    alert(`ComfyUI に届きませんでした。\n\n${comfyUrl()} が起動しているか、\n` +
+          '--enable-cors-header 付きで立ち上がっているかを確認してください。\n\n' +
+          ((e && e.message) || e));
+    showCopyStatus('ComfyUI に届きませんでした', false);
+  }
+}
+
+function configureComfyUrl(){
+  const next = window.prompt(
+    'ComfyUI のアドレス:\n\n読み込み済みのワークフロー: ' + (comfyWorkflowName() || '(なし)'),
+    comfyUrl()
+  );
+  if(next === null) return;
+  const trimmed = String(next).trim();
+  if(!trimmed){ localStorage.removeItem(COMFY_URL_KEY); }
+  else { localStorage.setItem(COMFY_URL_KEY, trimmed.replace(/\/+$/, '')); }
+  showCopyStatus('✓ 送り先: ' + comfyUrl(), true);
+}
+
 async function copyAll(ev){
   resetDerivedCaches();
   const old=S.active,parts=[];let errs=0;

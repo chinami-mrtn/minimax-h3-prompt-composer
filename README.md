@@ -1,5 +1,19 @@
 # H3 Prompt Composer
 
+> **これは [BMB12d3/minimax-h3-prompt-composer](https://github.com/BMB12d3/minimax-h3-prompt-composer) の fork です。**
+> 上流に一つだけ足しています — **組んだプロンプトを手元の ComfyUI へそのまま送るボタン**。
+>
+> - ヘッダーの **Send to ComfyUI** で、いま開いているジェネレーションのプロンプトを送る
+> - **Workflow…** で ComfyUI の `Export (API)` 形式の JSON を読み込む (一度読めば `localStorage` に残る)
+> - 差し込み先は `inputs.prompt` (H3 のノード) と `inputs.text` (CLIPTextEncode) の両方を拾う。
+>   複数あるときは、いま入っている文章の先頭を見せて選ばせる (ネガティブ側への誤爆を防ぐため)
+> - **⚙** で送り先アドレスを変える (既定 `http://127.0.0.1:8188`)
+> - 起点画像・seed・解像度は ComfyUI 側でそのまま触る。**運ぶのはプロンプトだけ**
+>
+> ComfyUI は `--enable-cors-header` 付きで起動してください (`file://` から投げるため)。
+>
+> `_SHA256.txt` は改造後の値に更新済みです。upstream の配布物とは一致しません。
+
 **Version 5.40.2**
 
 A free, standalone prompt-building app for **MiniMax H3** video generation and reference-guided image workflows.
